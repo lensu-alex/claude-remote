@@ -21,6 +21,8 @@ const HELP = `remote: control Claude on this laptop from your phone
   remote off       stop taking tasks on this laptop
   remote status    show which laptop is on
   remote logs      show recent helper activity (add -f to follow)
+  remote adopt     continue a terminal chat on the phone, as a copy
+                   (remote adopt <session-id> [title])
   remote notify    send a test notification to your phone
   remote send      show a picture or file in the chat on the phone
                    (remote send <file>... [--caption "text"]; used by Claude during a task)
@@ -271,6 +273,15 @@ async function send(args) {
   for (const file of sent) console.log(`Sent ${file.name} (${Math.max(1, Math.round(file.size / 1000))} KB). It now shows in the chat on the phone.`);
 }
 
+async function adopt([sessionId, ...words]) {
+  const config = requireConfig();
+  const { adoptSession } = await import('../src/adopt.js');
+  console.log('Copying the session. This is one Claude reply and can take a minute.');
+  const { cwd } = await adoptSession(connect(config), config, { sessionId, title: words.join(' ') });
+  console.log(`Added a chat for ${cwd}. Open it on the phone.`);
+  console.log('It is a copy: what happens in the terminal from now on does not show there, and the other way round.');
+}
+
 function logs(follow) {
   if (!fs.existsSync(LOG_FILE)) return console.log('No activity yet.');
   if (follow) return spawn('tail', ['-n', '40', '-f', LOG_FILE], { stdio: 'inherit' });
@@ -283,6 +294,7 @@ try {
   else if (command === 'on') await on();
   else if (command === 'off') await off();
   else if (command === 'status') await status();
+  else if (command === 'adopt') await adopt(rest);
   else if (command === 'logs') logs(rest.includes('-f'));
   else if (command === 'notify') await notify();
   else if (command === 'send') await send(rest);

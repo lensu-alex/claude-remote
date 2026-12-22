@@ -12,6 +12,7 @@ import { KEEP_FILES_DAYS, tidyFiles } from './files.js';
 import { readHealth } from './health.js';
 import { createPusher } from './push.js';
 import { cleanEffort, cleanModel, clip, runClaude } from './runner.js';
+import { createWatchdog, probeDatabase, replaceSelf } from './watchdog.js';
 
 const MAX_PARALLEL = 3;
 const HEARTBEAT_MS = 15_000;
@@ -26,6 +27,9 @@ const USAGE_MS = 20_000;
 const LOW_BATTERY = 20;
 const MAX_IMAGES = 3;
 const MAX_IMAGE_BYTES = 2_000_000;
+// No successful heartbeat for this long, while a fresh process gets an answer: restart.
+const STUCK_MS = 3 * 60_000;
+const RESTART_GAP_MS = 10 * 60_000;
 const IMAGE_EXT = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp' };
 // What this helper can do, so the website only offers controls that will have an effect.
 // 2: model and effort per message, files back from Claude, one-tap answers, the stay-awake switch.
@@ -67,12 +71,24 @@ export async function startDaemon(deps = {}) {
   const activeCount = () => [...jobs.values()].filter((job) => job.active).length;
   let standingDown = false;
   let shuttingDown = false;
+  let restarting = false;
   let stopNotice = 'Stopped.';
 
   if (standalone) {
     fs.mkdirSync(DIR, { recursive: true, mode: 0o700 });
     fs.writeFileSync(PID_FILE, String(process.pid));
   }
+
+  // A problem that repeats every few seconds is logged when it starts and when it ends, not each time.
+  const problems = new Map();
+  const failing = (what, message) => {
+    if (problems.get(what) === message) return;
+    problems.set(what, message);
+    log(`${what}: ${message} (not repeated until it changes)`);
+  };
+  const working = (what) => {
+    if (problems.delete(what)) log(`${what}: over, it works again`);
+  };
 
   const addEvent = async (conversationId, kind, body, state = null) => {
     const { error } = await db
@@ -423,7 +439,7 @@ export async function startDaemon(deps = {}) {
         }
         continue;
       }
-      if (activeCount() >= MAX_PARALLEL) continue;
+      if (restarting || activeCount() >= MAX_PARALLEL) continue;
       await startJob(ev);
     }
   }
@@ -440,10 +456,11 @@ export async function startDaemon(deps = {}) {
       do {
         again = false;
         await handleStops();
-        if (!standingDown && !shuttingDown) await takePending();
+        if (!standingDown && !shuttingDown && !restarting) await takePending();
       } while (again);
+      working('could not check for work');
     } catch (err) {
-      log('could not check for work:', err.message);
+      failing('could not check for work', err.message);
     } finally {
       ticking = false;
     }
@@ -456,7 +473,10 @@ export async function startDaemon(deps = {}) {
   }
 
   const setting = (key, value) =>
-    db.from('app_settings').upsert({ key, value }).then(({ error }) => error && log(`could not save ${key}:`, error.message));
+    db
+      .from('app_settings')
+      .upsert({ key, value })
+      .then(({ error }) => (error ? failing(`could not save ${key}`, error.message) : working(`could not save ${key}`)));
 
   // Plan usage, as Claude last reported it during a task.
   let latestUsage = null;
@@ -485,6 +505,8 @@ export async function startDaemon(deps = {}) {
 
   /** Holds or releases the wake lock: awake when the owner wants it, unless the battery is nearly empty. */
   async function applyAwake(state) {
+    // The replacement helper holds the lock from here on.
+    if (restarting) return;
     const low = batteryTooLow(state, batteryLow);
     const newlyLow = low && !batteryLow;
     batteryLow = low;
@@ -505,8 +527,9 @@ export async function startDaemon(deps = {}) {
     try {
       wanted = await readWanted();
     } catch (err) {
-      return log('could not read the stay-awake setting:', err.message);
+      return failing('could not read the stay-awake setting', err.message);
     }
+    working('could not read the stay-awake setting');
     if (wanted === awakeWanted) return;
     awakeWanted = wanted;
     log(wanted ? 'stay awake: on' : 'stay awake: off, the laptop may sleep');
@@ -546,10 +569,51 @@ export async function startDaemon(deps = {}) {
       foldersAt = Date.now();
     }
     const { data, error } = await db.from('devices').update(patch).eq('id', me).select('active').maybeSingle();
-    if (error) return log('heartbeat failed:', error.message);
+    if (error) return failing('heartbeat failed', error.message);
+    working('heartbeat failed');
+    watchdog.alive();
     if (data && !data.active) return standDown();
     await syncAwake();
   }
+
+  // --- recovering a stuck connection --------------------------------------
+
+  const everyMs = config.heartbeatMs ?? HEARTBEAT_MS;
+
+  async function restart(verdict) {
+    restarting = true;
+    log(`cannot reach the database from this process, but a new one can: ${verdict === 'inactive' ? 'another laptop is active, turning off' : 'restarting the helper'}`);
+    // Only replies that are already finished can be left here, with something still in the background.
+    for (const job of jobs.values()) job.run.stop();
+    await Promise.race([
+      Promise.allSettled([...jobs.values()].map((job) => job.run.done)),
+      new Promise((resolve) => setTimeout(resolve, 10_000).unref()),
+    ]);
+    // Released before the new helper takes its own: releasing afterwards would switch lid sleep back on.
+    wakeLock?.release();
+    // Without the goodbye to the database that `shutdown` sends: it would hang on the dead connection.
+    const result = verdict === 'inactive' ? 'stopped' : await replace();
+    if (result === 'failed') {
+      restarting = false;
+      log('the new helper did not start; carrying on and trying again later');
+      return applyAwake(health());
+    }
+    timers.forEach(clearInterval);
+    if (verdict === 'inactive' && standalone) fs.rmSync(PID_FILE, { force: true });
+    exit(0);
+  }
+
+  const replace = deps.replace ?? (() => replaceSelf({ pidFile: PID_FILE }));
+  const watchdog = createWatchdog({
+    now: deps.now,
+    everyMs,
+    stuckMs: config.stuckMs ?? STUCK_MS,
+    gapMs: config.restartGapMs ?? RESTART_GAP_MS,
+    restartedAt: Number(process.env.CLAUDE_REMOTE_RESTARTED_AT) || 0,
+    busy: () => activeCount() > 0 || shuttingDown || standingDown,
+    probe: deps.probe ?? probeDatabase,
+    restart,
+  });
 
   // Old command output is the bulk of the database; the conversation itself is kept.
   async function tidy() {
@@ -575,11 +639,16 @@ export async function startDaemon(deps = {}) {
   if (standalone) {
     timers.push(
       setInterval(tick, POLL_MS),
-      setInterval(heartbeat, HEARTBEAT_MS),
+      setInterval(heartbeat, everyMs),
+      setInterval(() => watchdog.check().catch((err) => log('restart check failed:', err.message)), everyMs),
       setInterval(reportHealth, HEALTH_MS),
       setInterval(tidy, TIDY_MS),
       setInterval(tidySentFiles, TIDY_MS),
     );
+    // Tells a helper that started this one as its replacement that it can go.
+    if (standalone && process.send) {
+      process.send('ready', () => process.disconnect());
+    }
     // Read the stay-awake switch first, so a laptop the owner let sleep is not held awake on start.
     await syncAwake();
     reportHealth();
@@ -587,5 +656,5 @@ export async function startDaemon(deps = {}) {
     tidySentFiles();
     tick();
   }
-  return { tick, heartbeat, reportHealth, tidy, shutdown, jobs, activeCount };
+  return { tick, heartbeat, reportHealth, tidy, shutdown, jobs, activeCount, watch: () => watchdog.check() };
 }

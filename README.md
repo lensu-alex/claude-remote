@@ -34,6 +34,7 @@ Neither side connects to the other directly. Both talk to Supabase, so nothing o
 | `remote off` | Stops taking tasks here. Running tasks are stopped. |
 | `remote status` | Shows which laptop is on. |
 | `remote logs` | Shows recent helper activity (`-f` to follow). |
+| `remote adopt <session-id> [title]` | Adds a chat on the phone that continues a terminal session, as a copy. Costs one Claude reply. The terminal session is only read, and the two go their own ways afterwards. |
 | `remote notify` | Sends a test notification to the phone. |
 | `remote send <file>` | Shows a picture or file in the chat on the phone. Claude runs this during a task. |
 
@@ -42,6 +43,7 @@ Leave the laptop plugged in with the lid open. A MacBook sleeps when the lid clo
 ## How tasks behave
 
 - **The phone is only a window.** Tasks run on the laptop. Closing the app or locking the phone changes nothing; a notification arrives when a task finishes, fails, or ends with a question, and when the laptop's battery is low.
+- **A stuck connection fixes itself.** If the helper has not reached the database for about 3 minutes while a fresh process can, it restarts itself (not during a task, at most once every 10 minutes). Anything a finished reply left running in the background is stopped.
 - **Several tasks at once.** Up to three work at the same time; more wait their turn. Messages inside one chat always run one after another, in order.
 - **Background work.** When a reply leaves something running in the background (a server, a long build), the chat still counts as finished. Sending the next message in that chat stops that background work first. Things you ask to keep running are started detached and survive.
 - **Long chats.** Claude summarizes older parts of a long chat on its own when it runs out of room. A long chat costs more of the plan's limit per message than a fresh one, so start a new task for a new topic.

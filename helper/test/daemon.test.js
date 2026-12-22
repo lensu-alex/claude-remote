@@ -50,7 +50,7 @@ const uploadDir = fs.mkdtempSync(path.join(os.tmpdir(), 'uploads-'));
 let power = { battery: 80, plugged: true, charging: false };
 let stayAwake = true;
 
-async function boot(tables) {
+async function boot(tables, extra = {}, settings = {}) {
   const db = fakeDb({ devices: [], conversations: [], events: [], app_settings: [], ...tables });
   const calls = [];
   const pushes = [];
@@ -65,7 +65,7 @@ async function boot(tables) {
     },
   };
   const daemon = await startDaemon({
-    config,
+    config: { ...config, ...settings },
     db,
     runClaude: fakeClaude(calls),
     push: { notify: async (payload) => pushes.push(payload) },
@@ -75,6 +75,7 @@ async function boot(tables) {
     readWanted: async () => stayAwake,
     uploadDir,
     lingerGraceMs: 0,
+    ...extra,
   });
   return { db, t: db.tables, calls, pushes, exits, daemon, lock };
 }
@@ -425,4 +426,121 @@ test('under 10% on battery it is let go to sleep anyway, and kept awake again on
   power = { battery: 11, plugged: true, charging: true };
   await daemon.reportHealth();
   assert.equal(lock.held, true);
+});
+
+// A daemon whose database can be cut off, with a clock the test moves and a fake replacement helper.
+async function bootStuck({ answer = 'active', replaced = 'ready' } = {}, tables = {}) {
+  let time = 1_000_000;
+  const restarts = [];
+  const probes = [];
+  const booted = await boot(
+    tables,
+    {
+      now: () => time,
+      probe: async () => (probes.push(time), answer),
+      replace: async () => (restarts.push({ held: booted.lock.held }), replaced),
+    },
+    { heartbeatMs: 1000, stuckMs: 5000, restartGapMs: 60_000 },
+  );
+  stayAwake = true;
+  power = { battery: 80, plugged: true, charging: false };
+  await booted.daemon.reportHealth();
+  // Moves the clock one heartbeat at a time, as the timers would.
+  const run = async (seconds) => {
+    for (let i = 0; i < seconds; i++) {
+      time += 1000;
+      await booted.daemon.heartbeat();
+      await booted.daemon.watch();
+    }
+  };
+  return { ...booted, restarts, probes, run, sleep: (ms) => (time += ms) };
+}
+
+test('a helper that cannot reach the database while a new process can replaces itself', async () => {
+  const { db, run, restarts, exits, lock } = await bootStuck();
+  await run(20);
+  assert.equal(restarts.length, 0);
+  db.down = 'TypeError: fetch failed';
+  await run(4);
+  assert.equal(restarts.length, 0);
+  await run(1);
+  assert.deepEqual(restarts, [{ held: false }]);
+  assert.equal(lock.held, false);
+  assert.deepEqual(exits, [0]);
+});
+
+test('no restart while the database is out of reach for everyone', async () => {
+  const { db, run, restarts, probes, exits } = await bootStuck({ answer: null });
+  db.down = 'TypeError: fetch failed';
+  await run(30);
+  assert.equal(restarts.length, 0);
+  assert.deepEqual(exits, []);
+  // Asked now and then, not on every check.
+  assert.ok(probes.length >= 2 && probes.length <= 8, String(probes.length));
+});
+
+test('time asleep is not counted as time without an answer', async () => {
+  const { db, run, sleep, restarts } = await bootStuck();
+  db.down = 'TypeError: fetch failed';
+  await run(2);
+  sleep(3_600_000);
+  await run(4);
+  assert.equal(restarts.length, 0);
+  await run(3);
+  assert.equal(restarts.length, 1);
+});
+
+test('the restart waits for a running task to end', async () => {
+  const { db, daemon, run, restarts } = await bootStuck({}, { conversations: [conversation()], events: [message(1, 'hang')] });
+  await daemon.tick();
+  await settle();
+  db.down = 'TypeError: fetch failed';
+  await run(30);
+  assert.equal(restarts.length, 0);
+  daemon.jobs.get('c1').run.stop();
+  await settle();
+  await run(2);
+  assert.equal(restarts.length, 1);
+});
+
+test('if the new helper does not start, the old one carries on and waits before trying again', async () => {
+  const { db, run, restarts, exits, lock } = await bootStuck({ replaced: 'failed' });
+  db.down = 'TypeError: fetch failed';
+  await run(40);
+  assert.equal(restarts.length, 1);
+  assert.deepEqual(exits, []);
+  assert.equal(lock.held, true);
+  await run(40);
+  assert.equal(restarts.length, 2);
+});
+
+test('a stuck helper that another laptop replaced turns off instead of taking over again', async () => {
+  const { db, run, restarts, exits } = await bootStuck({ answer: 'inactive' });
+  db.down = 'TypeError: fetch failed';
+  await run(10);
+  assert.equal(restarts.length, 0);
+  assert.deepEqual(exits, [0]);
+});
+
+test('a failure that repeats is logged once, and again when it is over', async () => {
+  const { db, daemon } = await boot({ devices: [] });
+  const lines = [];
+  const original = console.log;
+  console.log = (...args) => lines.push(args.slice(1).join(' '));
+  try {
+    db.down = 'TypeError: fetch failed';
+    for (let i = 0; i < 5; i++) await daemon.heartbeat();
+    for (let i = 0; i < 5; i++) await daemon.tick();
+    db.down = null;
+    await daemon.heartbeat();
+    await daemon.tick();
+  } finally {
+    console.log = original;
+  }
+  assert.deepEqual(lines, [
+    'heartbeat failed: TypeError: fetch failed (not repeated until it changes)',
+    'could not check for work: TypeError: fetch failed (not repeated until it changes)',
+    'heartbeat failed: over, it works again',
+    'could not check for work: over, it works again',
+  ]);
 });

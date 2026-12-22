@@ -224,7 +224,7 @@ export function guardSettings() {
   });
 }
 
-function childEnv(conversationId) {
+export function childEnv(conversationId) {
   const env = { ...process.env, CLAUDE_REMOTE: '1' };
   // Lets `remote send` (run by Claude to show the owner a file) know which chat it belongs to.
   if (conversationId) env.CLAUDE_REMOTE_CONVERSATION = conversationId;

@@ -9,6 +9,8 @@ export function fakeDb(tables = {}) {
     const q = { op: 'select', filters: [], rows: null, patch: null, single: false, returning: false, limit: null, order: null };
 
     function run() {
+      // Set `db.down` to a message to make every request fail, as when the connection is gone.
+      if (db.down) return { data: null, error: { message: db.down } };
       const match = (row) => q.filters.every((f) => f(row));
       let out = [];
       if (q.op === 'insert') {
@@ -93,5 +95,6 @@ export function fakeDb(tables = {}) {
   }
 
   const channel = { on: () => channel, subscribe: () => channel };
-  return { from, channel: () => channel, tables };
+  const db = { from, channel: () => channel, tables, down: null };
+  return db;
 }
