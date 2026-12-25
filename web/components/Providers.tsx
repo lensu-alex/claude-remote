@@ -6,6 +6,7 @@ import type { Session } from "@supabase/supabase-js";
 import { getSupabase, isConfigured } from "@/lib/supabase";
 import { deviceState } from "@/lib/format";
 import { registerServiceWorker } from "@/lib/push";
+import { readStore, removeStore, writeStore } from "@/lib/store";
 import { parseSettings, type AppSettings } from "@/lib/settings";
 import { reloadIfOutdated } from "@/lib/version";
 import type { Device, Health, Usage } from "@/lib/types";
@@ -14,6 +15,8 @@ import { Mark } from "./Icons";
 // ---------------------------------------------------------------------------
 // Session
 // ---------------------------------------------------------------------------
+
+const AFTER_LOGIN = "cr:after-login";
 
 type SessionValue = { session: Session | null; ready: boolean };
 const SessionContext = createContext<SessionValue>({ session: null, ready: false });
@@ -206,9 +209,17 @@ function SessionGate({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     if (!ready) return;
-    if (!session && !onLogin) router.replace("/login");
-    if (session && onLogin) router.replace("/");
-  }, [ready, session, onLogin, router]);
+    if (!session && !onLogin) {
+      // The study-hub button opens /update; signing in on the way should still end up there.
+      if (pathname === "/update") writeStore(AFTER_LOGIN, pathname + window.location.search);
+      router.replace("/login");
+    }
+    if (session && onLogin) {
+      const wanted = readStore<unknown>(AFTER_LOGIN, "");
+      removeStore(AFTER_LOGIN);
+      router.replace(wanted === "/update?setup" || wanted === "/update" ? wanted : "/");
+    }
+  }, [ready, session, onLogin, pathname, router]);
 
   // iOS only applies :active (pressed) styles when something listens for touches.
   useEffect(() => {
