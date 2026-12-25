@@ -17,6 +17,8 @@ const TASK =
 const LAST = "cr:update-hubs";
 const HOUR = 60 * 60 * 1000;
 const FRONT = "https://lensu-alex.github.io/";
+// The same front page, served by the owner's laptop.
+const LOCAL = "http://localhost:8640/";
 
 type Last = { at: number; id: string };
 
@@ -51,7 +53,7 @@ export default function UpdatePage() {
     }
     const before = readStore<Last | null>(LAST, null);
     if (before && Date.now() - before.at < HOUR) setLast(before);
-    else if (document.referrer.startsWith(FRONT)) void start();
+    else if ([FRONT, LOCAL].some((from) => document.referrer.startsWith(from))) void start();
     else setAsking(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
